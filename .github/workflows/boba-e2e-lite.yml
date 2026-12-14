@@ -13,6 +13,8 @@
 #   (the fork's own commit has none in their registry).
 # - The env file is written to $GITHUB_ENV, and the blob-report uploads (for
 #   their report-merge job, not in this workflow) are left out.
+# - One added step waits for the embedded Kind cluster's start-up and image
+#   pull to finish before the tests (their job leaves them in the background).
 name: Platform E2E Tests Lite (Boba benchmark)
 
 on:
@@ -101,6 +103,21 @@ jobs:
         uses: $/.github/actions/configure-kind-registry-cache
         with:
           cluster-name: archestra-mcp
+
+      # e2e-lite.sh leaves the embedded Kind start-up and its MCP server base
+      # image pull running in the background, to overlap Playwright's start.
+      # Boba copies the runner at its step, and a registry download in flight
+      # at that moment does not survive the copy, so finish them here.
+      - name: Finish embedded Kind warm-up
+        env:
+          MCP_SERVER_BASE_IMAGE: ${{ format('{0}/{1}:{2}', env.MCP_SERVER_BASE_IMAGE_REGISTRY, env.MCP_SERVER_BASE_IMAGE_NAME, env.UPSTREAM_SHA) }}
+        run: |
+          timeout 300 bash -c 'until docker logs archestra-lite 2>&1 | grep -q "MCP Server Runtime initialized"; do sleep 2; done'
+          time docker exec archestra-mcp-control-plane crictl pull "${MCP_SERVER_BASE_IMAGE}"
+          kubectl_lite() { docker exec archestra-lite kubectl --kubeconfig /app/data/.kubeconfig "$@"; }
+          timeout 180 bash -c "until [ -z \"\$(docker exec archestra-lite kubectl --kubeconfig /app/data/.kubeconfig get pods -n default --no-headers 2>/dev/null | grep -v agent-image | grep -v ' Running ')\" ]; do sleep 2; done" \
+            || echo "::warning::MCP server pods not all Running after 180 s"
+          kubectl_lite get pods -A -o wide
 
       - name: Create e2e test env
         run: |
