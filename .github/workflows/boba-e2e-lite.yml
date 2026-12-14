@@ -119,6 +119,26 @@ jobs:
             || echo "::warning::MCP server pods not all Running after 180 s"
           kubectl_lite get pods -A -o wide
 
+      # Diagnostic only: can the platform container reach the MCP server pods'
+      # NodePorts on the embedded Kind node (the path a local MCP install takes)?
+      - name: Kind networking check (diagnostic)
+        continue-on-error: true
+        run: |
+          kubectl_lite() { docker exec archestra-lite kubectl --kubeconfig /app/data/.kubeconfig "$@"; }
+          uname -r
+          lsmod | awk '{print $1}' | grep -E '^(xt_|nf_|nft_|br_netfilter|ip_tables|ip6_tables|nf_tables|ip_vs|veth|overlay)' | sort | tr '\n' ' '; echo
+          kubectl_lite get nodes -o wide
+          kubectl_lite get svc -A
+          kubectl_lite -n kube-system logs -l k8s-app=kube-proxy --tail=40 || true
+          docker exec archestra-mcp-control-plane sh -c 'echo "iptables KUBE rules: $(iptables-save 2>/dev/null | grep -c "^-A KUBE")"; echo "legacy KUBE rules: $(iptables-legacy-save 2>/dev/null | grep -c "^-A KUBE")"; echo "nft kube lines: $(nft list ruleset 2>/dev/null | grep -c kube)"' || true
+          docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}}={{$v.IPAddress}} {{end}}' archestra-mcp-control-plane archestra-lite
+          node_ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' archestra-mcp-control-plane | awk '{print $1}')
+          for port in $(kubectl_lite get svc -A -o jsonpath='{range .items[*]}{range .spec.ports[*]}{.nodePort}{" "}{end}{end}'); do
+            echo "host -> ${node_ip}:${port}: $(curl -s -m 5 -o /dev/null -w '%{http_code}' "http://${node_ip}:${port}/" || true)"
+            docker exec archestra-lite node -e "fetch('http://${node_ip}:${port}/',{signal:AbortSignal.timeout(5000)}).then(r=>console.log('platform -> ${node_ip}:${port}:',r.status),e=>console.log('platform -> ${node_ip}:${port}: ERR',e.cause?.code||e.name))" || true
+          done
+          docker logs archestra-lite 2>&1 | grep -E 'playwright-mcp|Managed Playwright|ECONNREFUSED|MCP server\(s\) started' | cut -c1-200 | tail -8
+
       - name: Create e2e test env
         run: |
           {
